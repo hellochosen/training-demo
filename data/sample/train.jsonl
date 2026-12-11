@@ -1,0 +1,16 @@
+{"text": "Question: What is the capital of France?\nAnswer: Paris is the capital of France."}
+{"text": "问题：中国的首都是哪里？\n回答：中国的首都是北京。"}
+{"text": "Question: Why is the ocean salty?\nAnswer: Seawater contains dissolved salts and minerals washed from rocks into the sea."}
+{"text": "问题：海水为什么是咸的？\n回答：海水中溶解了大量来自岩石和土壤的盐类与矿物质。"}
+{"text": "Question: What does MoE mean in large language models?\nAnswer: Mixture of Experts activates only a subset of expert networks per token to scale capacity efficiently."}
+{"text": "问题：什么是知识蒸馏？\n回答：知识蒸馏是让小模型（学生）学习大模型（教师）的输出分布，从而在更小参数量下接近大模型能力。"}
+{"text": "Question: Write a Python function that adds two numbers.\nAnswer:\ndef add(a, b):\n    return a + b"}
+{"text": "问题：1+1等于几？\n回答：1+1等于2。"}
+{"messages": [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "你好"}, {"role": "assistant", "content": "你好！有什么可以帮你的吗？"}]}
+{"messages": [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "What is 2+3?"}, {"role": "assistant", "content": "2+3 equals 5."}]}
+{"text": "The transformer architecture uses self-attention to model token interactions in parallel. Rotary position embeddings help encode relative positions."}
+{"text": "混合专家模型通常包含共享专家与路由专家。共享专家处理通用特征，路由专家处理更细分的模式。"}
+{"text": "Question: Name one benefit of GQA.\nAnswer: Grouped-Query Attention reduces KV cache size versus multi-head attention while preserving quality."}
+{"text": "问题：长上下文训练为什么要混合短文本？\n回答：避免模型在扩展上下文窗口后丢掉短文本任务上的能力。"}
+{"text": "In bilingual pretraining, carefully mixing Chinese and English corpora improves cross-lingual transfer for simple question answering."}
+{"text": "合成问答数据经过指令生成、进化、响应生成与质量过滤后，可以显著提升小模型的简单问答表现。"}

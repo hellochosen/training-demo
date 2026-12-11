@@ -1,0 +1,60 @@
+# Hunyuan-style S-tier bilingual pretrain (ZH/EN), simple QA target.
+# Activate ~0.7–1B, total ~5–8B with 8 routed experts + 1 shared.
+
+model:
+  hidden_size: 1024
+  num_layers: 20
+  num_attention_heads: 16
+  num_key_value_heads: 4
+  intermediate_size: 2816
+  vocab_size: 128000
+  max_seq_len: 4096
+  use_cla: true
+  cla_share_factor: 2
+  use_qk_norm: true
+  rope_theta: 10000.0
+  moe:
+    num_experts: 8
+    num_shared_expert: 1
+    moe_topk: 1
+    capacity_factor: 1.25
+    recycle_routing: true
+    aux_loss_coef: 0.01
+    z_loss_coef: 0.001
+
+optim:
+  lr_shared: 3.0e-4
+  lr_routed_scale: 0.31
+  weight_decay: 0.1
+  betas: [0.9, 0.95]
+  warmup_ratio: 0.02
+  min_lr_ratio: 0.1
+  anneal_ratio: 0.05
+  grad_clip: 1.0
+
+train:
+  tokens: 40000000000
+  seq_len: 4096
+  micro_batch_size: 2
+  grad_accum: 8
+  dtype: bf16
+  seed: 42
+  log_every: 10
+  save_every_steps: 500
+  max_steps: null          # null = derive from tokens; smoke uses CLI override
+  output_dir: outputs/s-pretrain
+
+data:
+  train_paths:
+    - data/sample/train.jsonl
+  mix:
+    zh_web_filtered: 0.35
+    en_web_filtered: 0.35
+    zh_en_synth_qa: 0.15
+    math_code_synth: 0.10
+    books_wiki: 0.05
+  pack: true
+  chat_style_ratio_in_last_5pct: 0.4
+
+tokenizer:
+  path: tokenizer          # replace with Hunyuan / HF tokenizer dir

@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+
+import torch
+from torch.utils.data import DataLoader, DistributedSampler
+
+# allow `python train/pretrain.py` without installing package
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from hunyuan_s.config import load_config
+from hunyuan_s.data import JsonlCausalDataset, RepeatingLoader, build_tokenizer
+from hunyuan_s.model import HunyuanSForCausalLM
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Hunyuan-style S-tier pretrain")
+    p.add_argument("--config", type=str, default="configs/s.yaml")
+    p.add_argument("--local_rank", type=int, default=-1)
+    p.add_argument("--max_steps", type=int, default=None, help="override; use 20 for smoke")
+    p.add_argument("--micro_batch_size", type=int, default=None)
+    p.add_argument("--output_dir", type=str, default=None)
+    p.add_argument("--deepspeed", type=str, default=None, help="path to ds json; optional")
+    return p.parse_args()
+
+
+def setup_distributed():
+    if "LOCAL_RANK" in os.environ:
+        local_rank = int(os.environ["LOCAL_RANK"])
+        torch.cuda.set_device(local_rank)
+        if not torch.distributed.is_initialized():
+            torch.distributed.init_process_group(backend="nccl")
+        return local_rank, torch.distributed.get_rank(), torch.distributed.get_world_size()
+    return 0, 0, 1
+
+
+def is_main(rank: int) -> bool:
+    return rank == 0
+
+
+def cosine_lr(step: int, total: int, warmup: int, base_lrs: list[float], min_ratio: float):
+    if step < warmup:
+        scale = (step + 1) / max(warmup, 1)
+    else:
+        progress = (step - warmup) / max(total - warmup, 1)
+        scale = min_ratio + 0.5 * (1 - min_ratio) * (1 + math.cos(math.pi * progress))
+    return [lr * scale for lr in base_lrs]
+
+
+def save_ckpt(path: Path, model, optimizer, step: int, cfg_dict: dict):
+    path.mkdir(parents=True, exist_ok=True)
+    raw = model.module if hasattr(model, "module") else model
+    torch.save(
+        {
+            "step": step,
+            "model": raw.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "config": cfg_dict,
+        },
+        path / f"step_{step}.pt",
+    )
+    with open(path / "latest.json", "w", encoding="utf-8") as f:
+        json.dump({"step": step}, f)
+
+
+def main():
+    args = parse_args()
+    local_rank, rank, world_size = setup_distributed()
+    cfg = load_config(args.config)
+
+    if args.max_steps is not None:
+        cfg.max_steps = args.max_steps
+    if args.micro_batch_size is not None:
+        cfg.micro_batch_size = args.micro_batch_size
+    if args.output_dir is not None:
+        cfg.output_dir = args.output_dir
+
+    torch.manual_seed(cfg.seed + rank)
+    device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
+
+    # Align vocab with tokenizer for smoke if fallback tokenizer is tiny
+    tokenizer = build_tokenizer(cfg.tokenizer_path)
+    vocab = len(tokenizer)
+    if vocab != cfg.model.vocab_size:
+        if is_main(rank):
+            print(f"[warn] tokenizer vocab={vocab} != config vocab={cfg.model.vocab_size}; using tokenizer size")
+        cfg.model.vocab_size = vocab
+
+    model = HunyuanSForCausalLM(cfg.model).to(device)
+    if world_size > 1:
+        model = torch.nn.parallel.DistributedDataParallel(
+            model, device_ids=[local_rank] if device.type == "cuda" else None, find_unused_parameters=False
+        )
+
+    raw_model = model.module if hasattr(model, "module") else model
+    groups = raw_model.param_groups(cfg.optim.lr_shared, cfg.optim.lr_routed_scale, cfg.optim.weight_decay)
+    base_lrs = [g["lr"] for g in groups]
+    optimizer = torch.optim.AdamW(groups, betas=tuple(cfg.optim.betas))
+
+    dataset = JsonlCausalDataset(cfg.data.train_paths, cfg.seq_len, tokenizer, pack=cfg.data.pack)
+    sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True) if world_size > 1 else None
+    loader = DataLoader(
+        dataset,
+        batch_size=cfg.micro_batch_size,
+        sampler=sampler,
+        shuffle=(sampler is None),
+        num_workers=2,
+        pin_memory=True,
+        drop_last=True,
+    )
+    data_iter = RepeatingLoader(loader)
+
+    tokens_per_step = cfg.micro_batch_size * cfg.seq_len * cfg.grad_accum * world_size
+    if cfg.max_steps is None:
+        cfg.max_steps = max(1, cfg.tokens // max(tokens_per_step, 1))
+    warmup = int(cfg.max_steps * cfg.optim.warmup_ratio)
+
+    if is_main(rank):
+        n_params = sum(p.numel() for p in raw_model.parameters())
+        print(json.dumps({
+            "world_size": world_size,
+            "params_m": round(n_params / 1e6, 2),
+            "max_steps": cfg.max_steps,
+            "tokens_per_step": tokens_per_step,
+            "seq_len": cfg.seq_len,
+            "experts": cfg.model.moe.num_experts,
+        }, ensure_ascii=False))
+
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+    t0 = time.time()
+    running = 0.0
+
+    for step in range(1, cfg.max_steps + 1):
+        if sampler is not None and (step - 1) % max(len(loader), 1) == 0:
+            sampler.set_epoch(step)
+
+        for g, lr in zip(optimizer.param_groups, cosine_lr(step, cfg.max_steps, warmup, base_lrs, cfg.optim.min_lr_ratio)):
+            g["lr"] = lr
+
+        loss_accum = 0.0
+        ce_accum = 0.0
+        for _ in range(cfg.grad_accum):
+            batch = next(data_iter)
+            input_ids = batch["input_ids"].to(device, non_blocking=True)
+            labels = batch["labels"].to(device, non_blocking=True)
+            out = model(input_ids=input_ids, labels=labels)
+            loss = out["loss"] / cfg.grad_accum
+            loss.backward()
+            loss_accum += float(out["loss"].detach())
+            ce_accum += float(out["ce_loss"].detach())
+
+        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.optim.grad_clip)
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+
+        running += loss_accum / cfg.grad_accum
+        if is_main(rank) and step % cfg.log_every == 0:
+            dt = time.time() - t0
+            tps = tokens_per_step * cfg.log_every / max(dt, 1e-6)
+            print(
+                f"step={step}/{cfg.max_steps} loss={running / cfg.log_every:.4f} "
+                f"ce={ce_accum / cfg.grad_accum:.4f} lr={optimizer.param_groups[0]['lr']:.2e} "
+                f"tok/s={tps:.0f}"
+            )
+            running = 0.0
+            t0 = time.time()
+
+        if is_main(rank) and step % cfg.save_every_steps == 0:
+            save_ckpt(Path(cfg.output_dir), model, optimizer, step, {"model": cfg.model.__dict__})
+
+    if is_main(rank):
+        save_ckpt(Path(cfg.output_dir), model, optimizer, cfg.max_steps, {"model": cfg.model.__dict__})
+        print("done")
+
+
+if __name__ == "__main__":
+    main()
