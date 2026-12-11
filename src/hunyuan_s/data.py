@@ -74,6 +74,49 @@ class JsonlCausalDataset(Dataset):
         return {"input_ids": ids, "labels": labels}
 
 
+class BinTokenDataset(Dataset):
+    """Fixed-length chunks over pre-tokenized uint32 .bin files (see scripts/tokenize_to_bin.py).
+
+    Chunks never straddle files; the tail shorter than seq_len in each file is dropped.
+    """
+
+    def __init__(self, bin_dir: str, seq_len: int):
+        import numpy as np
+
+        self.np = np
+        self.seq_len = seq_len
+        self.files = sorted(str(p) for p in Path(bin_dir).glob("*.bin"))
+        if not self.files:
+            raise FileNotFoundError(f"no .bin files in {bin_dir}")
+        self.chunks_per_file = []
+        for f in self.files:
+            n_tokens = Path(f).stat().st_size // 4
+            self.chunks_per_file.append(n_tokens // seq_len)
+        self.cum = np.cumsum([0] + self.chunks_per_file)
+        self.total = int(self.cum[-1])
+        if self.total == 0:
+            raise RuntimeError(f"{bin_dir} has fewer than seq_len={seq_len} tokens per file")
+        self._mmaps: dict[int, object] = {}
+
+    def __len__(self) -> int:
+        return self.total
+
+    def _mmap(self, file_idx: int):
+        mm = self._mmaps.get(file_idx)
+        if mm is None:
+            mm = self.np.memmap(self.files[file_idx], dtype=self.np.uint32, mode="r")
+            self._mmaps[file_idx] = mm
+        return mm
+
+    def __getitem__(self, idx: int):
+        file_idx = int(self.np.searchsorted(self.cum, idx, side="right") - 1)
+        local = idx - int(self.cum[file_idx])
+        start = local * self.seq_len
+        chunk = self._mmap(file_idx)[start : start + self.seq_len]
+        ids = torch.from_numpy(chunk.astype(self.np.int64))
+        return {"input_ids": ids, "labels": ids.clone()}
+
+
 class RepeatingLoader:
     """Infinite iterator over a DataLoader for step-based training."""
 

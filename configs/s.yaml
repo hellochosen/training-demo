@@ -45,6 +45,9 @@ train:
   output_dir: outputs/s-pretrain
 
 data:
+  # Pre-tokenized uint32 shards from scripts/tokenize_to_bin.py. Remove (or set null)
+  # to fall back to train_paths jsonl.
+  bin_dir: data/bin
   train_paths:
     - data/sample/train.jsonl
   mix:

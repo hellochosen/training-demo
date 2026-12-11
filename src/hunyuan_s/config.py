@@ -53,6 +53,7 @@ class OptimConfig:
 @dataclass
 class DataConfig:
     train_paths: list[str] = field(default_factory=lambda: ["data/sample/train.jsonl"])
+    bin_dir: str | None = None
     mix: dict[str, float] = field(default_factory=dict)
     pack: bool = True
     chat_style_ratio_in_last_5pct: float = 0.4

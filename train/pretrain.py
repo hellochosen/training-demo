@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from hunyuan_s.config import load_config
-from hunyuan_s.data import JsonlCausalDataset, RepeatingLoader, build_tokenizer
+from hunyuan_s.data import BinTokenDataset, JsonlCausalDataset, RepeatingLoader, build_tokenizer
 from hunyuan_s.model import HunyuanSForCausalLM
 
 
@@ -26,6 +26,7 @@ def parse_args():
     p.add_argument("--config", type=str, default="configs/s.yaml")
     p.add_argument("--local_rank", type=int, default=-1)
     p.add_argument("--max_steps", type=int, default=None, help="override; use 20 for smoke")
+    p.add_argument("--tokens", type=float, default=None, help="override total training tokens, e.g. 3e9")
     p.add_argument("--micro_batch_size", type=int, default=None)
     p.add_argument("--output_dir", type=str, default=None)
     p.add_argument("--deepspeed", type=str, default=None, help="path to ds json; optional")
@@ -78,6 +79,8 @@ def main():
 
     if args.max_steps is not None:
         cfg.max_steps = args.max_steps
+    if args.tokens is not None:
+        cfg.tokens = int(args.tokens)
     if args.micro_batch_size is not None:
         cfg.micro_batch_size = args.micro_batch_size
     if args.output_dir is not None:
@@ -105,7 +108,12 @@ def main():
     base_lrs = [g["lr"] for g in groups]
     optimizer = torch.optim.AdamW(groups, betas=tuple(cfg.optim.betas))
 
-    dataset = JsonlCausalDataset(cfg.data.train_paths, cfg.seq_len, tokenizer, pack=cfg.data.pack)
+    if cfg.data.bin_dir:
+        dataset = BinTokenDataset(cfg.data.bin_dir, cfg.seq_len)
+        if is_main(rank):
+            print(f"data: {len(dataset)} chunks x {cfg.seq_len} = {len(dataset) * cfg.seq_len / 1e9:.3f}B tokens from {cfg.data.bin_dir}")
+    else:
+        dataset = JsonlCausalDataset(cfg.data.train_paths, cfg.seq_len, tokenizer, pack=cfg.data.pack)
     sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True) if world_size > 1 else None
     loader = DataLoader(
         dataset,
