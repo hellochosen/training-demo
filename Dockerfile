@@ -1,19 +1,19 @@
-FROM pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel
+# Reuse your existing MiniMind training image (PyTorch 2.8 + CUDA 12.8).
+FROM minimind-train:torch2.8-cu128
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONPATH=/nvme/yedc/training-demo/src
 
-WORKDIR /workspace/hunyuan-s
+WORKDIR /nvme/yedc/training-demo
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        git curl ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
+# Only install extras not already in minimind-train (deepspeed etc.).
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    || pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple \
+       --trusted-host mirrors.aliyun.com -r requirements.txt
 
 COPY . .
-ENV PYTHONPATH=/workspace/hunyuan-s/src
 
 CMD ["bash"]
