@@ -17,11 +17,26 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 def apply_rope(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
     # q,k: [B, H, T, D]
-    cos = cos.unsqueeze(0).unsqueeze(0)
-    sin = sin.unsqueeze(0).unsqueeze(0)
+    cos = cos.unsqueeze(0).unsqueeze(0).to(dtype=q.dtype)
+    sin = sin.unsqueeze(0).unsqueeze(0).to(dtype=q.dtype)
     q = (q * cos) + (_rotate_half(q) * sin)
     k = (k * cos) + (_rotate_half(k) * sin)
     return q, k
+
+
+def chunked_cross_entropy(logits: torch.Tensor, labels: torch.Tensor, chunk_size: int = 1024) -> torch.Tensor:
+    flat_logits = logits.reshape(-1, logits.size(-1))
+    flat_labels = labels.reshape(-1)
+    total = flat_logits.new_zeros((), dtype=torch.float32)
+    for start in range(0, flat_labels.numel(), chunk_size):
+        total = total + F.cross_entropy(
+            flat_logits[start : start + chunk_size].float(),
+            flat_labels[start : start + chunk_size],
+            ignore_index=-100,
+            reduction="sum",
+        )
+    denom = (flat_labels != -100).sum().clamp_min(1).to(dtype=torch.float32)
+    return total / denom
 
 
 class RMSNorm(nn.Module):
@@ -111,21 +126,31 @@ class Attention(nn.Module):
             # q still needs rope; k already roped from owner layer
             cos_q = cos.unsqueeze(0).unsqueeze(0)
             sin_q = sin.unsqueeze(0).unsqueeze(0)
+            cos_q = cos_q.to(dtype=q.dtype)
+            sin_q = sin_q.to(dtype=q.dtype)
             q = (q * cos_q) + (_rotate_half(q) * sin_q)
             produced_kv = shared_kv
 
-        # repeat kv for GQA
-        if self.n_kv != self.n_heads:
+        attn_dtype = q.dtype
+        if k.dtype != attn_dtype:
+            k = k.to(dtype=attn_dtype)
+        if v.dtype != attn_dtype:
+            v = v.to(dtype=attn_dtype)
+        use_gqa = self.n_kv != self.n_heads
+        if use_gqa and q.device.type == "cpu" and attn_dtype != torch.float32:
             rep = self.n_heads // self.n_kv
             k = k.repeat_interleave(rep, dim=1)
             v = v.repeat_interleave(rep, dim=1)
-
-        scale = 1.0 / math.sqrt(self.head_dim)
-        scores = torch.matmul(q, k.transpose(-2, -1)) * scale
-        if attn_mask is not None:
-            scores = scores + attn_mask.to(dtype=scores.dtype)
-        probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(dtype=v.dtype)
-        out = torch.matmul(probs, v)
+            use_gqa = False
+        out = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=None,
+            dropout_p=0.0,
+            is_causal=True,
+            enable_gqa=use_gqa,
+        )
         out = out.transpose(1, 2).contiguous().view(b, t, -1)
         return self.o_proj(out), produced_kv
 
@@ -187,48 +212,56 @@ class MixedMLPMoE(nn.Module):
         router_prob_mean = probs.mean(0)
         aux_loss = self.num_experts * (tokens_per_expert * router_prob_mean).sum()
 
-        capacity = int(math.ceil(self.capacity_factor * n_tokens / self.num_experts))
+        capacity = max(int(math.ceil(self.capacity_factor * n_tokens / self.num_experts)), 1)
         routed_out = torch.zeros_like(flat)
-        expert_counts = torch.zeros(self.num_experts, device=flat.device, dtype=torch.long)
 
-        # greedy assign with recycle overflow
-        order = torch.argsort(top_v.squeeze(-1), descending=True)
-        overflow: list[int] = []
+        scores = top_v[:, 0]
+        expert_ids = top_i[:, 0]
+        order = torch.argsort(scores, descending=True)
+        sorted_experts = expert_ids[order]
+        one_hot = F.one_hot(sorted_experts, self.num_experts)
+        rank = (one_hot.cumsum(0) * one_hot).sum(-1)
+        keep = rank <= capacity
         assignment = torch.full((n_tokens,), -1, device=flat.device, dtype=torch.long)
-        for idx in order.tolist():
-            e = int(top_i[idx, 0])
-            if expert_counts[e] < capacity:
-                assignment[idx] = e
-                expert_counts[e] += 1
-            else:
-                overflow.append(idx)
+        assignment[order[keep]] = sorted_experts[keep]
 
-        if self.recycle and overflow:
-            # randomly send overflow tokens to experts with remaining capacity
-            free = (capacity - expert_counts).clamp(min=0)
-            free_experts = torch.arange(self.num_experts, device=flat.device)[free > 0]
-            if free_experts.numel() > 0:
-                for idx in overflow:
-                    # pick among experts that still have room
-                    free = (capacity - expert_counts).clamp(min=0)
-                    free_experts = torch.arange(self.num_experts, device=flat.device)[free > 0]
-                    if free_experts.numel() == 0:
-                        break
-                    e = int(free_experts[torch.randint(0, free_experts.numel(), (1,))])
-                    assignment[idx] = e
-                    expert_counts[e] += 1
-                    # use recycled expert's router prob mass approx via uniform
-                    top_v[idx, 0] = probs[idx, e]
+        if self.recycle:
+            assigned_now = assignment >= 0
+            counts_now = torch.bincount(
+                torch.where(assigned_now, assignment, torch.full_like(assignment, self.num_experts)),
+                minlength=self.num_experts + 1,
+            )[: self.num_experts]
+            free = (capacity - counts_now).clamp(min=0)
+            overflow_idx = torch.nonzero(assignment < 0, as_tuple=False).squeeze(-1)
+            slot_experts = torch.repeat_interleave(
+                torch.arange(self.num_experts, device=flat.device),
+                free,
+            )
+            n_fill = min(int(overflow_idx.numel()), int(slot_experts.numel()))
+            if n_fill > 0:
+                overflow_idx = overflow_idx[torch.randperm(overflow_idx.numel(), device=flat.device)]
+                slot_experts = slot_experts[torch.randperm(slot_experts.numel(), device=flat.device)]
+                chosen = overflow_idx[:n_fill]
+                dest = slot_experts[:n_fill]
+                assignment[chosen] = dest
+                top_v[chosen, 0] = probs[chosen, dest].to(dtype=top_v.dtype)
+
+        mapped = torch.where(assignment >= 0, assignment, torch.full_like(assignment, self.num_experts))
+        expert_counts = torch.bincount(mapped, minlength=self.num_experts + 1)[: self.num_experts]
 
         for e, expert in enumerate(self.experts):
-            mask = assignment == e
-            if not mask.any():
-                routed_out = routed_out + expert(flat[:0]).to(dtype=routed_out.dtype).sum() * 0
-                continue
-            tokens = flat[mask]
-            out = expert(tokens)
-            weight = top_v[mask, 0].unsqueeze(-1).to(dtype=out.dtype)
-            routed_out[mask] = (out * weight).to(dtype=routed_out.dtype)
+            is_e = assignment == e
+            slot = is_e.to(dtype=torch.long).cumsum(0) - 1
+            valid = is_e & (slot >= 0) & (slot < capacity)
+            dest = torch.where(valid, slot, torch.full_like(slot, capacity))
+            buf = flat.new_zeros(capacity + 1, flat.size(-1))
+            buf.index_add_(0, dest, flat)
+            expert_out = expert(buf[:capacity])
+            picked = expert_out.index_select(0, slot.clamp(0, capacity - 1))
+            weight = top_v[:, 0].unsqueeze(-1).to(dtype=picked.dtype)
+            contrib = (picked * weight).to(dtype=routed_out.dtype)
+            routed_out = routed_out + torch.where(valid.unsqueeze(-1), contrib, torch.zeros_like(contrib))
+            routed_out = routed_out + expert_out.reshape(-1)[:1].to(dtype=routed_out.dtype).sum() * 0
 
         hidden = (shared_out + routed_out).to(dtype=flat.dtype).view(b, t, h)
         load = expert_counts.float() / max(n_tokens, 1)
@@ -316,9 +349,6 @@ class HunyuanSForCausalLM(nn.Module):
         x = self.embed(input_ids)
         cos, sin = self.rope(t, x.device)
 
-        mask = torch.full((t, t), float("-inf"), device=x.device, dtype=torch.float32)
-        mask = torch.triu(mask, diagonal=1)
-
         aux_losses = []
         z_losses = []
         loads = []
@@ -326,7 +356,7 @@ class HunyuanSForCausalLM(nn.Module):
         for i, layer in enumerate(self.layers):
             use_shared = self.cfg.use_cla and (i % self.cfg.cla_share_factor != 0)
             x, kv, aux, z, load = layer(
-                x, cos, sin, mask, shared_kv if use_shared else None
+                x, cos, sin, None, shared_kv if use_shared else None
             )
             if layer.attn.is_kv_owner:
                 shared_kv = kv
@@ -341,11 +371,7 @@ class HunyuanSForCausalLM(nn.Module):
         if labels is not None:
             shift_logits = logits[:, :-1].contiguous()
             shift_labels = labels[:, 1:].contiguous()
-            ce = F.cross_entropy(
-                shift_logits.float().view(-1, shift_logits.size(-1)),
-                shift_labels.view(-1),
-                ignore_index=-100,
-            )
+            ce = chunked_cross_entropy(shift_logits, shift_labels)
             aux = torch.stack(aux_losses).float().mean()
             z = torch.stack(z_losses).float().mean()
             coef_a = self.cfg.moe.aux_loss_coef
@@ -356,7 +382,6 @@ class HunyuanSForCausalLM(nn.Module):
                 "ce_loss": ce.detach(),
                 "aux_loss": aux.detach(),
                 "z_loss": z.detach(),
-                "logits": logits,
                 "expert_load": torch.stack(loads).mean(0).detach(),
             }
 

@@ -29,6 +29,7 @@ def parse_args():
     p.add_argument("--max_steps", type=int, default=None, help="override; use 20 for smoke")
     p.add_argument("--tokens", type=float, default=None, help="override total training tokens, e.g. 3e9")
     p.add_argument("--micro_batch_size", type=int, default=None)
+    p.add_argument("--log_every", type=int, default=None)
     p.add_argument("--output_dir", type=str, default=None)
     p.add_argument("--deepspeed", type=str, default=None, help="path to ds json; optional")
     return p.parse_args()
@@ -109,6 +110,8 @@ def main():
         cfg.tokens = int(args.tokens)
     if args.micro_batch_size is not None:
         cfg.micro_batch_size = args.micro_batch_size
+    if args.log_every is not None:
+        cfg.log_every = args.log_every
     if args.output_dir is not None:
         cfg.output_dir = args.output_dir
 
@@ -120,7 +123,10 @@ def main():
     vocab = len(tokenizer)
     if vocab != cfg.model.vocab_size:
         if is_main(rank):
-            print(f"[warn] tokenizer vocab={vocab} != config vocab={cfg.model.vocab_size}; using tokenizer size")
+            print(
+                f"[warn] tokenizer vocab={vocab} != config vocab={cfg.model.vocab_size}; using tokenizer size",
+                flush=True,
+            )
         cfg.model.vocab_size = vocab
 
     model = HunyuanSForCausalLM(cfg.model).to(device)
@@ -138,7 +144,10 @@ def main():
     if cfg.data.bin_dir:
         dataset = BinTokenDataset(cfg.data.bin_dir, cfg.seq_len)
         if is_main(rank):
-            print(f"data: {len(dataset)} chunks x {cfg.seq_len} = {len(dataset) * cfg.seq_len / 1e9:.3f}B tokens from {cfg.data.bin_dir}")
+            print(
+                f"data: {len(dataset)} chunks x {cfg.seq_len} = {len(dataset) * cfg.seq_len / 1e9:.3f}B tokens from {cfg.data.bin_dir}",
+                flush=True,
+            )
     else:
         dataset = JsonlCausalDataset(cfg.data.train_paths, cfg.seq_len, tokenizer, pack=cfg.data.pack)
     sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True) if world_size > 1 else None
@@ -169,14 +178,19 @@ def main():
             "experts": cfg.model.moe.num_experts,
             "dtype": cfg.dtype,
             "autocast": amp_enabled,
-        }, ensure_ascii=False))
+            "micro_batch_size": cfg.micro_batch_size,
+            "grad_accum": cfg.grad_accum,
+            "log_every": cfg.log_every,
+        }, ensure_ascii=False), flush=True)
 
     model.train()
     optimizer.zero_grad(set_to_none=True)
     t0 = time.time()
     running = 0.0
+    window_steps = 0
 
     for step in range(1, cfg.max_steps + 1):
+        step_t0 = time.time()
         if sampler is not None and (step - 1) % max(len(loader), 1) == 0:
             sampler.set_epoch(step)
 
@@ -216,15 +230,27 @@ def main():
         optimizer.zero_grad(set_to_none=True)
 
         running += loss_accum / cfg.grad_accum
-        if is_main(rank) and step % cfg.log_every == 0:
+        window_steps += 1
+        log_every = max(int(cfg.log_every), 1)
+        if is_main(rank) and (step <= 3 or step % log_every == 0):
+            step_dt = time.time() - step_t0
             dt = time.time() - t0
-            tps = tokens_per_step * cfg.log_every / max(dt, 1e-6)
+            tps = tokens_per_step * window_steps / max(dt, 1e-6)
+            step_tps = tokens_per_step / max(step_dt, 1e-6)
+            loss_val = (loss_accum / cfg.grad_accum) if step <= 3 else (running / max(window_steps, 1))
+            if device.type == "cuda":
+                max_mem = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
+            else:
+                max_mem = 0.0
             print(
-                f"step={step}/{cfg.max_steps} loss={running / cfg.log_every:.4f} "
+                f"step={step}/{cfg.max_steps} loss={loss_val:.4f} "
                 f"ce={ce_accum / cfg.grad_accum:.4f} lr={optimizer.param_groups[0]['lr']:.2e} "
-                f"tok/s={tps:.0f}"
+                f"step_s={step_dt:.3f} tok/s={step_tps:.0f} avg_tok/s={tps:.0f} "
+                f"max_mem_gb={max_mem:.2f}",
+                flush=True,
             )
             running = 0.0
+            window_steps = 0
             t0 = time.time()
 
         if is_main(rank) and step % cfg.save_every_steps == 0:
@@ -232,7 +258,7 @@ def main():
 
     if is_main(rank):
         save_ckpt(Path(cfg.output_dir), model, optimizer, cfg.max_steps, {"model": cfg.model.__dict__})
-        print("done")
+        print("done", flush=True)
 
 
 if __name__ == "__main__":
