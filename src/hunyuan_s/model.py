@@ -31,9 +31,11 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        dtype = x.dtype
+        x = x.float()
         var = x.pow(2).mean(dim=-1, keepdim=True)
         x = x * torch.rsqrt(var + self.eps)
-        return self.weight * x
+        return (self.weight.float() * x).to(dtype)
 
 
 class RotaryEmbedding(nn.Module):
@@ -117,8 +119,8 @@ class Attention(nn.Module):
         scale = 1.0 / math.sqrt(self.head_dim)
         scores = torch.matmul(q, k.transpose(-2, -1)) * scale
         if attn_mask is not None:
-            scores = scores + attn_mask
-        probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
+            scores = scores + attn_mask.to(dtype=scores.dtype)
+        probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(dtype=v.dtype)
         out = torch.matmul(probs, v)
         out = out.transpose(1, 2).contiguous().view(b, t, -1)
         return self.o_proj(out), produced_kv
@@ -171,9 +173,9 @@ class MixedMLPMoE(nn.Module):
         for exp in self.shared:
             shared_out = shared_out + exp(flat)
 
-        logits = self.router(flat)
-        z_loss = logits.float().pow(2).mean()
-        probs = F.softmax(logits, dim=-1)
+        logits = self.router(flat).float()
+        z_loss = logits.pow(2).mean()
+        probs = F.softmax(logits, dim=-1, dtype=torch.float32)
         top_v, top_i = torch.topk(probs, k=self.topk, dim=-1)
 
         # load balance aux (Switch-style)
@@ -220,10 +222,10 @@ class MixedMLPMoE(nn.Module):
                 continue
             tokens = flat[mask]
             out = expert(tokens)
-            weight = top_v[mask, 0].unsqueeze(-1)
-            routed_out[mask] = out * weight
+            weight = top_v[mask, 0].unsqueeze(-1).to(dtype=out.dtype)
+            routed_out[mask] = (out * weight).to(dtype=routed_out.dtype)
 
-        hidden = (shared_out + routed_out).view(b, t, h)
+        hidden = (shared_out + routed_out).to(dtype=flat.dtype).view(b, t, h)
         load = expert_counts.float() / max(n_tokens, 1)
         return MoEOutput(hidden=hidden, aux_loss=aux_loss, z_loss=z_loss, load=load)
 
@@ -291,8 +293,7 @@ class HunyuanSForCausalLM(nn.Module):
         x = self.embed(input_ids)
         cos, sin = self.rope(t, x.device)
 
-        # causal mask
-        mask = torch.full((t, t), float("-inf"), device=x.device, dtype=x.dtype)
+        mask = torch.full((t, t), float("-inf"), device=x.device, dtype=torch.float32)
         mask = torch.triu(mask, diagonal=1)
 
         aux_losses = []
@@ -318,12 +319,12 @@ class HunyuanSForCausalLM(nn.Module):
             shift_logits = logits[:, :-1].contiguous()
             shift_labels = labels[:, 1:].contiguous()
             ce = F.cross_entropy(
-                shift_logits.view(-1, shift_logits.size(-1)),
+                shift_logits.float().view(-1, shift_logits.size(-1)),
                 shift_labels.view(-1),
                 ignore_index=-100,
             )
-            aux = torch.stack(aux_losses).mean()
-            z = torch.stack(z_losses).mean()
+            aux = torch.stack(aux_losses).float().mean()
+            z = torch.stack(z_losses).float().mean()
             coef_a = self.cfg.moe.aux_loss_coef
             coef_z = self.cfg.moe.z_loss_coef
             loss = ce + coef_a * aux + coef_z * z

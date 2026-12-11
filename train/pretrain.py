@@ -47,6 +47,29 @@ def is_main(rank: int) -> bool:
     return rank == 0
 
 
+_DTYPES = {
+    "bf16": torch.bfloat16,
+    "bfloat16": torch.bfloat16,
+    "fp16": torch.float16,
+    "float16": torch.float16,
+    "fp32": torch.float32,
+    "float32": torch.float32,
+}
+
+
+def resolve_amp(dtype_name: str, device: torch.device):
+    key = str(dtype_name or "bf16").lower()
+    if key not in _DTYPES:
+        raise ValueError(f"unsupported train.dtype: {dtype_name}")
+    amp_dtype = _DTYPES[key]
+    enabled = amp_dtype != torch.float32
+    if enabled and device.type not in ("cuda", "cpu"):
+        enabled = False
+    use_scaler = amp_dtype == torch.float16 and enabled and device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+    return amp_dtype, enabled, scaler
+
+
 def cosine_lr(step: int, total: int, warmup: int, base_lrs: list[float], min_ratio: float):
     if step < warmup:
         scale = (step + 1) / max(warmup, 1)
@@ -98,6 +121,7 @@ def main():
         cfg.model.vocab_size = vocab
 
     model = HunyuanSForCausalLM(cfg.model).to(device)
+    amp_dtype, amp_enabled, scaler = resolve_amp(cfg.dtype, device)
     if world_size > 1:
         model = torch.nn.parallel.DistributedDataParallel(
             model, device_ids=[local_rank] if device.type == "cuda" else None, find_unused_parameters=False
@@ -140,6 +164,8 @@ def main():
             "tokens_per_step": tokens_per_step,
             "seq_len": cfg.seq_len,
             "experts": cfg.model.moe.num_experts,
+            "dtype": cfg.dtype,
+            "autocast": amp_enabled,
         }, ensure_ascii=False))
 
     model.train()
@@ -160,14 +186,24 @@ def main():
             batch = next(data_iter)
             input_ids = batch["input_ids"].to(device, non_blocking=True)
             labels = batch["labels"].to(device, non_blocking=True)
-            out = model(input_ids=input_ids, labels=labels)
-            loss = out["loss"] / cfg.grad_accum
-            loss.backward()
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
+                out = model(input_ids=input_ids, labels=labels)
+                loss = out["loss"] / cfg.grad_accum
+            if scaler.is_enabled():
+                scaler.scale(loss).backward()
+            else:
+                loss.backward()
             loss_accum += float(out["loss"].detach())
             ce_accum += float(out["ce_loss"].detach())
 
+        if scaler.is_enabled():
+            scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.optim.grad_clip)
-        optimizer.step()
+        if scaler.is_enabled():
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            optimizer.step()
         optimizer.zero_grad(set_to_none=True)
 
         running += loss_accum / cfg.grad_accum
