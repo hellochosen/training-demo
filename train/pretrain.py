@@ -7,6 +7,7 @@ import math
 import os
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -36,9 +37,11 @@ def parse_args():
 def setup_distributed():
     if "LOCAL_RANK" in os.environ:
         local_rank = int(os.environ["LOCAL_RANK"])
-        torch.cuda.set_device(local_rank)
+        use_cuda = torch.cuda.is_available()
+        if use_cuda:
+            torch.cuda.set_device(local_rank)
         if not torch.distributed.is_initialized():
-            torch.distributed.init_process_group(backend="nccl")
+            torch.distributed.init_process_group(backend="nccl" if use_cuda else "gloo")
         return local_rank, torch.distributed.get_rank(), torch.distributed.get_world_size()
     return 0, 0, 1
 
@@ -182,17 +185,23 @@ def main():
 
         loss_accum = 0.0
         ce_accum = 0.0
-        for _ in range(cfg.grad_accum):
+        for micro in range(cfg.grad_accum):
             batch = next(data_iter)
             input_ids = batch["input_ids"].to(device, non_blocking=True)
             labels = batch["labels"].to(device, non_blocking=True)
-            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-                out = model(input_ids=input_ids, labels=labels)
-                loss = out["loss"] / cfg.grad_accum
-            if scaler.is_enabled():
-                scaler.scale(loss).backward()
-            else:
-                loss.backward()
+            sync_ctx = (
+                model.no_sync()
+                if world_size > 1 and micro < cfg.grad_accum - 1
+                else nullcontext()
+            )
+            with sync_ctx:
+                with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
+                    out = model(input_ids=input_ids, labels=labels)
+                    loss = out["loss"] / cfg.grad_accum
+                if scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                else:
+                    loss.backward()
             loss_accum += float(out["loss"].detach())
             ce_accum += float(out["ce_loss"].detach())
 

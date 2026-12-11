@@ -70,16 +70,18 @@ class Attention(nn.Module):
         self.head_dim = cfg.head_dim
         self.use_qk_norm = cfg.use_qk_norm
 
+        # CLA: odd layers can reuse previous layer KV when share_factor==2
+        self.is_kv_owner = (not cfg.use_cla) or (layer_idx % cfg.cla_share_factor == 0)
+
         self.q_proj = nn.Linear(cfg.hidden_size, self.n_heads * self.head_dim, bias=False)
-        self.k_proj = nn.Linear(cfg.hidden_size, self.n_kv * self.head_dim, bias=False)
-        self.v_proj = nn.Linear(cfg.hidden_size, self.n_kv * self.head_dim, bias=False)
         self.o_proj = nn.Linear(self.n_heads * self.head_dim, cfg.hidden_size, bias=False)
         if self.use_qk_norm:
             self.q_norm = RMSNorm(self.head_dim)
-            self.k_norm = RMSNorm(self.head_dim)
-
-        # CLA: odd layers can reuse previous layer KV when share_factor==2
-        self.is_kv_owner = (not cfg.use_cla) or (layer_idx % cfg.cla_share_factor == 0)
+        if self.is_kv_owner:
+            self.k_proj = nn.Linear(cfg.hidden_size, self.n_kv * self.head_dim, bias=False)
+            self.v_proj = nn.Linear(cfg.hidden_size, self.n_kv * self.head_dim, bias=False)
+            if self.use_qk_norm:
+                self.k_norm = RMSNorm(self.head_dim)
 
     def forward(
         self,
@@ -92,7 +94,7 @@ class Attention(nn.Module):
         b, t, _ = x.shape
         q = self.q_proj(x).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
 
-        if self.is_kv_owner or shared_kv is None:
+        if self.is_kv_owner:
             k = self.k_proj(x).view(b, t, self.n_kv, self.head_dim).transpose(1, 2)
             v = self.v_proj(x).view(b, t, self.n_kv, self.head_dim).transpose(1, 2)
             if self.use_qk_norm:
@@ -100,6 +102,8 @@ class Attention(nn.Module):
                 k = self.k_norm(k)
             q, k = apply_rope(q, k, cos, sin)
             produced_kv = (k, v)
+        elif shared_kv is None:
+            raise RuntimeError("CLA reuse layer requires shared key/value states")
         else:
             k, v = shared_kv
             if self.use_qk_norm:
@@ -219,6 +223,7 @@ class MixedMLPMoE(nn.Module):
         for e, expert in enumerate(self.experts):
             mask = assignment == e
             if not mask.any():
+                routed_out = routed_out + expert(flat[:0]).to(dtype=routed_out.dtype).sum() * 0
                 continue
             tokens = flat[mask]
             out = expert(tokens)
@@ -258,6 +263,24 @@ class HunyuanSForCausalLM(nn.Module):
         # weight tying
         self.lm_head.weight = self.embed.weight
         self._init_weights()
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        own = nn.Module.state_dict(self)
+        filtered = {}
+        for key, value in state_dict.items():
+            if key in own:
+                filtered[key] = value
+                continue
+            parts = key.split(".")
+            if (
+                len(parts) >= 4
+                and parts[0] == "layers"
+                and parts[2] == "attn"
+                and parts[3] in {"k_proj", "v_proj", "k_norm"}
+            ):
+                continue
+            filtered[key] = value
+        return super().load_state_dict(filtered, strict=strict, assign=assign)
 
     def _init_weights(self):
         for m in self.modules():
