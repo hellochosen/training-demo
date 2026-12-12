@@ -118,21 +118,48 @@ class BinTokenDataset(Dataset):
 
 
 class RepeatingLoader:
-    """Infinite iterator over a DataLoader for step-based training."""
+    """Infinite iterator over a DataLoader for step-based training.
 
-    def __init__(self, loader):
+    When a DistributedSampler is provided, each pass calls set_epoch so shuffle
+    order is deterministic and resume can seek without replaying all batches.
+    """
+
+    def __init__(self, loader, sampler=None):
         self.loader = loader
-        self._it = iter(loader)
+        self.sampler = sampler
+        self.epoch = 0
+        self._epoch_len = max(len(loader), 1)
+        self._batches_in_epoch = 0
+        self._it = None
+        self._start_epoch()
+
+    def _start_epoch(self):
+        if self.sampler is not None and hasattr(self.sampler, "set_epoch"):
+            self.sampler.set_epoch(self.epoch)
+        self._it = iter(self.loader)
+        self._batches_in_epoch = 0
+
+    def seek(self, batches_done: int):
+        batches_done = max(int(batches_done), 0)
+        self.epoch = batches_done // self._epoch_len
+        offset = batches_done % self._epoch_len
+        self._start_epoch()
+        for _ in range(offset):
+            next(self._it)
+            self._batches_in_epoch += 1
 
     def __iter__(self):
         return self
 
     def __next__(self):
         try:
-            return next(self._it)
+            batch = next(self._it)
         except StopIteration:
-            self._it = iter(self.loader)
-            return next(self._it)
+            self.epoch += 1
+            self._start_epoch()
+            batch = next(self._it)
+        self._batches_in_epoch += 1
+        return batch
 
 
 def build_tokenizer(path: str):

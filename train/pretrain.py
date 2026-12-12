@@ -31,6 +31,12 @@ def parse_args():
     p.add_argument("--micro_batch_size", type=int, default=None)
     p.add_argument("--log_every", type=int, default=None)
     p.add_argument("--output_dir", type=str, default=None)
+    p.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        help="checkpoint path, or 'auto' to load step from output_dir/latest.json",
+    )
     p.add_argument("--deepspeed", type=str, default=None, help="path to ds json; optional")
     return p.parse_args()
 
@@ -99,6 +105,21 @@ def save_ckpt(path: Path, model, optimizer, step: int, cfg_dict: dict):
         json.dump({"step": step}, f)
 
 
+def resolve_resume_path(resume: str, output_dir: str) -> Path:
+    if resume == "auto":
+        latest_path = Path(output_dir) / "latest.json"
+        if not latest_path.exists():
+            raise FileNotFoundError(f"resume=auto but missing {latest_path}")
+        with open(latest_path, "r", encoding="utf-8") as f:
+            step = int(json.load(f)["step"])
+        ckpt_path = Path(output_dir) / f"step_{step}.pt"
+    else:
+        ckpt_path = Path(resume)
+    if not ckpt_path.exists():
+        raise FileNotFoundError(f"resume checkpoint not found: {ckpt_path}")
+    return ckpt_path
+
+
 def main():
     args = parse_args()
     local_rank, rank, world_size = setup_distributed()
@@ -141,6 +162,17 @@ def main():
     base_lrs = [g["lr"] for g in groups]
     optimizer = torch.optim.AdamW(groups, betas=tuple(cfg.optim.betas))
 
+    start_step = 0
+    resume_path = None
+    if args.resume:
+        resume_path = resolve_resume_path(args.resume, cfg.output_dir)
+        ckpt = torch.load(resume_path, map_location=device, weights_only=False)
+        raw_model.load_state_dict(ckpt["model"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        start_step = int(ckpt["step"])
+        if is_main(rank):
+            print(f"resume: {resume_path} step={start_step}", flush=True)
+
     if cfg.data.bin_dir:
         dataset = BinTokenDataset(cfg.data.bin_dir, cfg.seq_len)
         if is_main(rank):
@@ -150,22 +182,39 @@ def main():
             )
     else:
         dataset = JsonlCausalDataset(cfg.data.train_paths, cfg.seq_len, tokenizer, pack=cfg.data.pack)
-    sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True) if world_size > 1 else None
+    sampler = DistributedSampler(
+        dataset,
+        num_replicas=world_size,
+        rank=rank,
+        shuffle=True,
+        seed=cfg.seed,
+        drop_last=True,
+    )
     loader = DataLoader(
         dataset,
         batch_size=cfg.micro_batch_size,
         sampler=sampler,
-        shuffle=(sampler is None),
+        shuffle=False,
         num_workers=2,
-        pin_memory=True,
+        pin_memory=device.type == "cuda",
         drop_last=True,
     )
-    data_iter = RepeatingLoader(loader)
+    data_iter = RepeatingLoader(loader, sampler=sampler)
+    if start_step > 0:
+        data_iter.seek(start_step * cfg.grad_accum)
 
     tokens_per_step = cfg.micro_batch_size * cfg.seq_len * cfg.grad_accum * world_size
     if cfg.max_steps is None:
         cfg.max_steps = max(1, cfg.tokens // max(tokens_per_step, 1))
     warmup = int(cfg.max_steps * cfg.optim.warmup_ratio)
+
+    if start_step >= cfg.max_steps:
+        if is_main(rank):
+            print(
+                f"resume step={start_step} already >= max_steps={cfg.max_steps}; nothing to do",
+                flush=True,
+            )
+        return
 
     if is_main(rank):
         n_params = sum(p.numel() for p in raw_model.parameters())
@@ -173,6 +222,7 @@ def main():
             "world_size": world_size,
             "params_m": round(n_params / 1e6, 2),
             "max_steps": cfg.max_steps,
+            "start_step": start_step,
             "tokens_per_step": tokens_per_step,
             "seq_len": cfg.seq_len,
             "experts": cfg.model.moe.num_experts,
@@ -181,6 +231,7 @@ def main():
             "micro_batch_size": cfg.micro_batch_size,
             "grad_accum": cfg.grad_accum,
             "log_every": cfg.log_every,
+            "resume": str(resume_path) if resume_path is not None else None,
         }, ensure_ascii=False), flush=True)
 
     model.train()
@@ -189,10 +240,8 @@ def main():
     running = 0.0
     window_steps = 0
 
-    for step in range(1, cfg.max_steps + 1):
+    for step in range(start_step + 1, cfg.max_steps + 1):
         step_t0 = time.time()
-        if sampler is not None and (step - 1) % max(len(loader), 1) == 0:
-            sampler.set_epoch(step)
 
         for g, lr in zip(optimizer.param_groups, cosine_lr(step, cfg.max_steps, warmup, base_lrs, cfg.optim.min_lr_ratio)):
             g["lr"] = lr
@@ -232,12 +281,13 @@ def main():
         running += loss_accum / cfg.grad_accum
         window_steps += 1
         log_every = max(int(cfg.log_every), 1)
-        if is_main(rank) and (step <= 3 or step % log_every == 0):
+        first_resume_steps = step <= start_step + 3
+        if is_main(rank) and (first_resume_steps or step % log_every == 0):
             step_dt = time.time() - step_t0
             dt = time.time() - t0
             tps = tokens_per_step * window_steps / max(dt, 1e-6)
             step_tps = tokens_per_step / max(step_dt, 1e-6)
-            loss_val = (loss_accum / cfg.grad_accum) if step <= 3 else (running / max(window_steps, 1))
+            loss_val = (loss_accum / cfg.grad_accum) if first_resume_steps else (running / max(window_steps, 1))
             if device.type == "cuda":
                 max_mem = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
             else:
